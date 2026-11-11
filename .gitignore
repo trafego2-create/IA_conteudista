@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 *.json
+
+# backups e saidas locais de parser/importacao (copia do banco - nunca versionar)
+dados/

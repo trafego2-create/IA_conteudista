@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 
-from core import canonizar_materia, get_supabase  # noqa: E402
+from core import canonizar_materia, get_supabase, problemas_questao_curada  # noqa: E402
 
 CAMPOS_TABELA = (
     'concurso', 'materia', 'tema', 'origem', 'formato', 'banca_ano', 'status',
@@ -22,7 +22,7 @@ CAMPOS_TABELA = (
     'arquivo_origem', 'hash_conteudo',
 )
 
-LOTE = 500
+LOTE = 100  # 500 dava statement timeout no Supabase
 
 DEPENDE_DE_IMAGEM_RE = re.compile(
     r'\b(imagem|figura|tira|quadrinho|gr[aá]fico|ilustra[cç][aã]o|foto(?:grafia)?|mapa)\s+a\s+seguir\b'
@@ -42,7 +42,7 @@ def carregar_registros(path):
         registros = json.load(f)
     for r in registros:
         r['materia'] = canonizar_materia(r.get('materia'))
-        r['status'] = 'pendente_revisao' if depende_de_imagem(r) else 'aprovada'
+        r['status'] = 'pendente_revisao' if (depende_de_imagem(r) or problemas_questao_curada(r)) else 'aprovada'
     return registros
 
 

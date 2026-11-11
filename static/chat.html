@@ -179,7 +179,6 @@
         delimiters: [
           { left: '$$', right: '$$', display: true },
           { left: '\\[', right: '\\]', display: true },
-          { left: '$', right: '$', display: false },
           { left: '\\(', right: '\\)', display: false },
         ],
         throwOnError: false,
@@ -279,7 +278,10 @@
     listaMensagens.scrollTop = listaMensagens.scrollHeight;
   }
 
+  let aguardando = false;
+
   async function enviarMensagem(texto) {
+    aguardando = true;
     historico.push({ role: 'user', content: texto });
     renderizarMensagem('user', texto);
 
@@ -299,17 +301,25 @@
       indicador.remove();
 
       if (!resposta.ok) {
-        renderizarMensagem('assistant', 'Erro ao falar com o agente (status ' + resposta.status + ').');
+        // pedido que falhou sai do historico: senao o proximo envio leva o pedido antigo junto e
+        // o modelo executa de novo (questoes duplicadas)
+        historico.pop();
+        renderizarMensagem('assistant', 'Erro ao falar com o agente (status ' + resposta.status + '). Pode tentar de novo.');
         return;
       }
       const dados = await resposta.json();
-      historico.push({ role: 'assistant', content: dados.resposta });
-      renderizarMensagem('assistant', dados.resposta);
+      historico.push({ role: 'assistant', content: dados.resposta || '' });
+      renderizarMensagem('assistant', dados.resposta || '');
+      if (dados.simulado_texto) {
+        renderizarMensagem('assistant', dados.simulado_texto);
+      }
       (dados.questoes_geradas || []).forEach(renderizarQuestao);
     } catch (erro) {
       indicador.remove();
-      renderizarMensagem('assistant', 'Erro de conexão com o agente.');
+      historico.pop();
+      renderizarMensagem('assistant', 'Erro de conexão com o agente. Pode tentar de novo.');
     } finally {
+      aguardando = false;
       botao.disabled = false;
       campo.focus();
     }
@@ -318,7 +328,9 @@
   form.addEventListener('submit', (evento) => {
     evento.preventDefault();
     const texto = campo.value.trim();
-    if (!texto) return;
+    // Enter durante uma resposta em andamento disparava outro envio (requestSubmit ignora o
+    // botao desabilitado) e o pedido anterior rodava de novo
+    if (!texto || aguardando) return;
     campo.value = '';
     campo.style.height = 'auto';
     enviarMensagem(texto);

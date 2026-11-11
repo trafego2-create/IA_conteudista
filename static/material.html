@@ -87,6 +87,7 @@
         <option value="apostila_docx_heading">Apostila DOCX (Sumário é TOC automático do Word)</option>
         <option value="mq_digital">Banco de questões reais (MQ Digital)</option>
         <option value="simulado_antigo">Simulado antigo (comentário logo após cada questão)</option>
+        <option value="documento_livre">Documento simples, sem Sumário (lei, material próprio) - base para gerar questões</option>
       </select>
 
       <label>Concurso (sigla)</label>
@@ -98,6 +99,11 @@
 
       <label id="labelMateria">Matéria</label>
       <input type="text" id="materia" placeholder="ex.: Direito Constitucional">
+
+      <div id="areaTema" class="oculto">
+        <label>Assunto (opcional - se vazio, usa o nome do arquivo)</label>
+        <input type="text" id="tema" placeholder="ex.: Lei 14.133/2021 - Licitações">
+      </div>
 
       <div id="areaOrigem" class="oculto">
         <label>Marcar questões como</label>
@@ -203,8 +209,20 @@
 </div>
 
 <script>
-  const TIPOS_MATERIA_OBRIGATORIA = ['apostila_unica', 'apostila_docx_heading', 'mq_digital'];
-  const TIPOS_MATERIA_OCULTA = ['apostila_combinada', 'simulado_antigo'];
+  const TIPOS_MATERIA_OBRIGATORIA = ['apostila_unica', 'apostila_docx_heading', 'mq_digital', 'documento_livre'];
+  // simulado antigo: materia opcional, usada so quando o arquivo nao tem cabecalho de materia
+  const TIPOS_MATERIA_OCULTA = ['apostila_combinada'];
+
+  // texto vindo do banco/arquivo entra escapado: '<' no enunciado sumia/cortava a linha
+  function esc(valor) {
+    return String(valor ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  // erro 500 vinha em texto puro e o .json() estourava como 'Erro de conexao'
+  async function lerCorpo(resposta) {
+    const texto = await resposta.text();
+    try { return JSON.parse(texto); } catch (e) { return { detail: texto.slice(0, 300) }; }
+  }
 
   const selecaoFonte = new Set();
   const selecaoQuestoes = new Set();
@@ -222,6 +240,7 @@
     document.getElementById('materia').classList.toggle('oculto', TIPOS_MATERIA_OCULTA.includes(tipo));
     document.getElementById('materia').required = TIPOS_MATERIA_OBRIGATORIA.includes(tipo);
     document.getElementById('areaOrigem').classList.toggle('oculto', tipo !== 'simulado_antigo');
+    document.getElementById('areaTema').classList.toggle('oculto', tipo !== 'documento_livre');
   }
   document.getElementById('tipo').addEventListener('change', atualizarCamposTipo);
   atualizarCamposTipo();
@@ -237,12 +256,14 @@
     dados.append('concurso', document.getElementById('concurso').value.trim());
     const materia = document.getElementById('materia').value.trim();
     if (materia) dados.append('materia', materia);
+    const tema = document.getElementById('tema').value.trim();
+    if (tema && document.getElementById('tipo').value === 'documento_livre') dados.append('tema', tema);
     const origemSelecionada = document.querySelector('input[name=origem]:checked');
     if (origemSelecionada) dados.append('origem', origemSelecionada.value);
 
     try {
       const resposta = await fetch('/api/material/preview', { method: 'POST', body: dados });
-      const corpo = await resposta.json();
+      const corpo = await lerCorpo(resposta);
       if (!resposta.ok) {
         mostrarMensagem('mensagemPreview', corpo.detail || 'Erro ao pré-visualizar.', 'erro');
         return;
@@ -265,16 +286,16 @@
       ? ['materia', 'tema', 'ordem', 'pagina', 'tamanho_trecho']
       : ['materia', 'tema', 'formato', 'gabarito', 'enunciado'];
     tabela.querySelector('thead').innerHTML =
-      '<tr>' + colunas.map((c) => `<th>${c}</th>`).join('') + '</tr>';
+      '<tr>' + colunas.map((c) => `<th>${esc(c)}</th>`).join('') + '</tr>';
     tabela.querySelector('tbody').innerHTML = corpo.resumo.map((linha) =>
-      '<tr>' + colunas.map((c) => `<td>${linha[c] ?? ''}</td>`).join('') + '</tr>'
+      '<tr>' + colunas.map((c) => `<td>${esc(linha[c])}</td>`).join('') + '</tr>'
     ).join('');
 
     const falhasEl = document.getElementById('falhasPreview');
     if (corpo.falhas && corpo.falhas.length) {
       falhasEl.classList.remove('oculto');
       falhasEl.textContent = `${corpo.falhas.length} falha(s) na extração: ` +
-        corpo.falhas.map((f) => `#${f.numero} (${f.motivo})`).join('; ');
+        corpo.falhas.map((f) => (f.numero !== undefined ? `#${f.numero} ` : '') + `(${f.motivo})`).join('; ');
     } else {
       falhasEl.classList.add('oculto');
     }
@@ -293,7 +314,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ preview_id: ultimaPreview.preview_id }),
       });
-      const corpo = await resposta.json();
+      const corpo = await lerCorpo(resposta);
       if (!resposta.ok) {
         mostrarMensagem('mensagemPreview', corpo.detail || 'Erro ao salvar.', 'erro');
         return;
@@ -325,14 +346,14 @@
     const params = new URLSearchParams();
     if (concurso) params.set('concurso', concurso);
     const resposta = await fetch('/api/material/fonte?' + params.toString());
-    const corpo = await resposta.json();
+    const corpo = await lerCorpo(resposta);
     const tbody = document.querySelector('#tabelaFonte tbody');
     tbody.innerHTML = corpo.linhas.map((linha) => `
       <tr>
         <td><input type="checkbox" data-id="${linha.id}"></td>
-        <td>${linha.concurso}</td><td>${linha.materia}</td><td>${linha.tema}</td>
-        <td>${linha.ordem}</td><td>${linha.pagina ?? ''}</td>
-        <td>${linha.tamanho_trecho}</td><td>${linha.arquivo_origem}</td>
+        <td>${esc(linha.concurso)}</td><td>${esc(linha.materia)}</td><td>${esc(linha.tema)}</td>
+        <td>${esc(linha.ordem)}</td><td>${esc(linha.pagina)}</td>
+        <td>${esc(linha.tamanho_trecho)}</td><td>${esc(linha.arquivo_origem)}</td>
       </tr>`).join('');
     document.getElementById('contagemFonte').textContent = `${corpo.linhas.length} linha(s)`;
     tbody.querySelectorAll('input[type=checkbox]').forEach((cb) => {
@@ -357,13 +378,13 @@
     if (origem) params.set('origem', origem);
     if (status) params.set('status', status);
     const resposta = await fetch('/api/material/questoes?' + params.toString());
-    const corpo = await resposta.json();
+    const corpo = await lerCorpo(resposta);
     const tbody = document.querySelector('#tabelaQuestoes tbody');
     tbody.innerHTML = corpo.linhas.map((linha) => `
       <tr>
         <td><input type="checkbox" data-id="${linha.id}"></td>
-        <td>${linha.concurso}</td><td>${linha.materia}</td><td>${linha.origem}</td>
-        <td>${linha.formato ?? ''}</td><td>${linha.status}</td><td>${linha.enunciado}</td>
+        <td>${esc(linha.concurso)}</td><td>${esc(linha.materia)}</td><td>${esc(linha.origem)}</td>
+        <td>${esc(linha.formato)}</td><td>${esc(linha.status)}</td><td>${esc(linha.enunciado)}</td>
       </tr>`).join('');
     document.getElementById('contagemQuestoes').textContent = `${corpo.linhas.length} linha(s)`;
     tbody.querySelectorAll('input[type=checkbox]').forEach((cb) => {
@@ -402,7 +423,7 @@
     const resposta = await fetch('/api/material/fonte/excluir', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
     });
-    const corpo = await resposta.json();
+    const corpo = await lerCorpo(resposta);
     if (!resposta.ok) { mostrarMensagem('mensagemFonte', corpo.detail || 'Erro ao excluir.', 'erro'); return; }
     baixarBackup(corpo.apagadas);
     mostrarMensagem('mensagemFonte', `${corpo.apagadas.length} linha(s) apagada(s). Backup baixado.`, 'sucesso');
@@ -415,7 +436,7 @@
     const resposta = await fetch('/api/material/questoes/excluir', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
     });
-    const corpo = await resposta.json();
+    const corpo = await lerCorpo(resposta);
     if (!resposta.ok) { mostrarMensagem('mensagemQuestoes', corpo.detail || 'Erro ao excluir.', 'erro'); return; }
     baixarBackup(corpo.apagadas);
     mostrarMensagem('mensagemQuestoes', `${corpo.apagadas.length} linha(s) apagada(s). Backup baixado.`, 'sucesso');

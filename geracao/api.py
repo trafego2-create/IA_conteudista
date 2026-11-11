@@ -1,8 +1,10 @@
 import json
+import logging
 import os
 import sys
 import tempfile
 import uuid
+from collections import Counter
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Form, HTTPException, UploadFile
@@ -17,7 +19,8 @@ from core import (  # noqa: E402
     QuestaoNaoEncontrada, buscar_material_fonte, excluir_material_fonte, excluir_questoes_curadas,
     gerar_lote, gerar_questao, get_openai, inserir_material_fonte, inserir_questoes_curadas,
     listar_concursos, listar_materias, listar_materias_geracao, listar_material_fonte,
-    listar_questoes_curadas, revisar_questao, sortear_simulado, sortear_simulado_estratificado,
+    canonizar_materia, listar_questoes_curadas, resolver_concurso, revisar_questao, sortear_simulado,
+    sortear_simulado_estratificado,
 )
 
 PARSER_DIR = os.path.join(os.path.dirname(__file__), '..', 'parser')
@@ -25,7 +28,7 @@ if PARSER_DIR not in sys.path:
     sys.path.insert(0, PARSER_DIR)
 
 from parse_apostila import (  # noqa: E402
-    parse_apostila, parse_apostila_docx_por_heading, parse_apostila_single,
+    parse_apostila, parse_apostila_docx_por_heading, parse_apostila_single, parse_documento_livre,
 )
 from parse_mq_digital import parse_mq_digital  # noqa: E402
 from parse_simulado_antigo import parse_simulado  # noqa: E402
@@ -52,6 +55,10 @@ Regras de negócio importantes, explique ao usuário quando relevante:
   por revisão humana. Se a ferramenta falhar por falta de estoque aprovado suficiente, não existe
   fallback gerando questões novas para simulado - explique isso e sugira gerar mais questões
   Mestre em Questões primeiro (que depois de revisadas e aprovadas entram no estoque de simulados).
+- Se o usuário pedir um simulado sem dizer quantas questões (nem a distribuição por matéria),
+  PERGUNTE a quantidade antes de chamar montar_simulado - não invente um número.
+- Se montar_simulado devolver erro, diga exatamente o que faltou e NÃO diga que montou o simulado
+  (nada foi montado). Se for falta de estoque numa matéria, ofereça montar sem ela ou com menos.
 - Se o usuário pedir um simulado com quantidade por matéria (ex.: "3 de Português, 1 de Redação..."),
   use o parâmetro distribuicao da ferramenta montar_simulado em vez do parâmetro quantidade solto.
   ANTES de montar a distribuicao, sempre chame listar_materias pra pegar a grafia exata das
@@ -71,7 +78,7 @@ Regras de negócio importantes, explique ao usuário quando relevante:
   no sentido amplo). Se o nome usado pelo usuário soar muito diferente do oficial, chame
   listar_materias_geracao primeiro pra conferir a grafia exata salva no banco.
 - Fórmulas, equações, frações, matrizes e expressões matemáticas/químicas nas questões geradas
-  vêm em notação LaTeX (delimitador $...$ ou $$...$$) - ao listar a questão na resposta, reproduza
+  vêm em notação LaTeX (delimitador \\( ... \\), \\[ ... \\] ou $$...$$) - ao listar a questão na resposta, reproduza
   o LaTeX exatamente como veio, não converta pra texto plano nem remova os delimitadores.
 - gerar_questoes aceita o parâmetro instrucoes pra qualquer detalhe do pedido que não seja
   concurso/matéria/formato (ex.: "que envolvam cálculo", "nível difícil", "estilo de uma banca
@@ -83,7 +90,12 @@ Regras de negócio importantes, explique ao usuário quando relevante:
   dizer "avise se quiser ver os outros" - os outros já foram gerados e aparecem pro usuário de
   qualquer forma, então a resposta que finge que faltam é enganosa.
 
-Ao listar questões (de um simulado ou recém-geradas) na resposta, siga este formato exato pra
+SIMULADO: quando montar_simulado der certo, as questões do simulado já aparecem na tela
+automaticamente, logo abaixo da sua resposta, no formato numerado completo (com texto de apoio,
+alternativas, comentário e gabarito, exatamente como estão no banco). NÃO reescreva as questões
+do simulado: responda só com um resumo curto (concurso, quantidade e quantas de cada matéria).
+
+Ao listar questões recém-geradas na resposta, siga este formato exato pra
 cada questão, sem markdown/negrito e sem agrupar por matéria com cabeçalho - só numeração
 sequencial "01.", "02." etc:
 
@@ -250,6 +262,16 @@ TOOLS = [
 
 
 def executar_ferramenta(nome: str, argumentos: dict) -> dict:
+    """Erro inesperado vira {'erro': ...} pro modelo explicar ao usuario - antes virava 500 e a
+    tela so mostrava 'Erro ao falar com o agente', mesmo com questoes ja gravadas no banco."""
+    try:
+        return _executar_ferramenta(nome, argumentos)
+    except Exception as e:  # noqa: BLE001
+        logging.exception('falha na ferramenta %s', nome)
+        return {'erro': f'falha ao executar {nome}: {e}'}
+
+
+def _executar_ferramenta(nome: str, argumentos: dict) -> dict:
     if nome == 'listar_concursos':
         return {'concursos': listar_concursos()}
     if nome == 'gerar_questoes':
@@ -271,6 +293,8 @@ def executar_ferramenta(nome: str, argumentos: dict) -> dict:
             formato = argumentos.get('formato')
             if argumentos.get('distribuicao'):
                 return sortear_simulado_estratificado(argumentos['concurso'], argumentos['distribuicao'], formato)
+            if not argumentos.get('quantidade'):
+                return {'erro': 'falta a quantidade de questoes (ou a distribuicao por materia) - pergunte ao usuario'}
             return sortear_simulado(argumentos['concurso'], argumentos['quantidade'], formato)
         except EstoqueInsuficiente as e:
             return {'erro': str(e)}
@@ -344,24 +368,47 @@ def chat(req: ChatRequest):
     # so questoes vindas de gerar_questoes nascem pendentes de revisao - as de
     # montar_simulado ja sao 'aprovada' por definicao, nao precisam de botao
     questoes_geradas = []
+    simulados = []
 
-    for _ in range(5):
+    for rodada in range(MAX_RODADAS_CHAT):
+        # ultima rodada: obriga resposta em texto. Antes, passando de 5 rodadas o endpoint dava
+        # 500 depois de ja ter gravado as questoes - os cards se perdiam
+        extra = {'tool_choice': 'none'} if rodada == MAX_RODADAS_CHAT - 1 else {}
         resposta = client.chat.completions.create(
             model=req.model,
             messages=mensagens,
             tools=TOOLS,
+            **extra,
         )
         msg = resposta.choices[0].message
 
         if not msg.tool_calls:
-            return {'resposta': msg.content, 'questoes_geradas': questoes_geradas}
+            return {
+                'resposta': msg.content,
+                'questoes_geradas': questoes_geradas,
+                'simulado_texto': '\n\n'.join(formatar_simulado(s) for s in simulados) or None,
+            }
 
         mensagens.append(msg.model_dump(exclude_none=True))
         for chamada in msg.tool_calls:
-            argumentos = json.loads(chamada.function.arguments)
+            try:
+                argumentos = json.loads(chamada.function.arguments or '{}')
+            except json.JSONDecodeError:
+                argumentos = {}
             resultado = executar_ferramenta(chamada.function.name, argumentos)
             if chamada.function.name == 'gerar_questoes':
                 questoes_geradas.extend(resultado.get('questoes', []))
+            if chamada.function.name == 'montar_simulado' and resultado.get('questoes'):
+                # o modelo nao redigita o simulado (risco de trocar gabarito/cortar texto em 30+
+                # questoes, e o texto de apoio nem estava no formato): o servidor formata direto
+                # do banco e o modelo recebe so o resumo
+                simulados.append(resultado)
+                resultado = {
+                    'concurso': resultado.get('concurso'),
+                    'quantidade': resultado.get('quantidade'),
+                    'por_materia': dict(Counter(q.get('materia') for q in resultado['questoes'])),
+                    'aviso': 'as questoes ja aparecem na tela abaixo da sua resposta - nao reescreva',
+                }
             mensagens.append({
                 'role': 'tool',
                 'tool_call_id': chamada.id,
@@ -371,17 +418,46 @@ def chat(req: ChatRequest):
     raise HTTPException(status_code=500, detail='limite de chamadas de ferramenta excedido numa unica resposta')
 
 
+MAX_RODADAS_CHAT = 8
+
+
+def formatar_simulado(simulado: dict) -> str:
+    """Mesmo formato que o time ja copia do chat (01. "enunciado" / alternativas ou ( ) Certo /
+    Comentário / Gabarito), montado direto do banco. Texto de apoio aparece antes da primeira
+    questao que o usa (e de novo so quando muda)."""
+    partes = []
+    texto_anterior = None
+    for n, q in enumerate(simulado.get('questoes', []), start=1):
+        bloco = []
+        apoio = (q.get('texto_auxiliar') or '').strip()
+        if apoio and apoio != texto_anterior:
+            bloco.append(f'Texto de apoio:\n{apoio}\n')
+        texto_anterior = apoio or texto_anterior
+        bloco.append(f'{n:02d}. "{(q.get("enunciado") or "").strip()}"\n')
+        if q.get('formato') == 'abcde' and q.get('alternativas'):
+            bloco.append('\n'.join(f'{letra}) {texto}' for letra, texto in sorted(q['alternativas'].items())))
+        else:
+            bloco.append('( ) Certo\n( ) Errado')
+        if (q.get('comentario') or '').strip():
+            bloco.append(f'\nComentário: {q["comentario"].strip()}')
+        gabarito = q.get('gabarito') or ''
+        bloco.append(f'\nGabarito: {gabarito.capitalize() if gabarito in ("CERTO", "ERRADO") else gabarito}')
+        partes.append('\n'.join(bloco))
+    return '\n\n\n'.join(partes)
+
+
 # =====================================================================
 # Administracao de conteudo (pagina /material) - lista/inclui/exclui
 # material_fonte e questoes curadas (banco_real/simulado_migrado).
 # =====================================================================
 
-TIPOS_MATERIAL_FONTE = {'apostila_combinada', 'apostila_unica', 'apostila_docx_heading'}
+TIPOS_MATERIAL_FONTE = {'apostila_combinada', 'apostila_unica', 'apostila_docx_heading', 'documento_livre'}
 TIPOS_QUESTOES = {'mq_digital', 'simulado_antigo'}
 
 # previews pendentes de confirmacao, em memoria (processo unico, sem persistencia -
 # um restart do servidor derruba previews nao confirmados, o que e aceitavel: so re-envia)
 PREVIEWS: dict = {}
+MAX_PREVIEWS = 20
 
 
 class ExcluirIdsRequest(BaseModel):
@@ -392,9 +468,14 @@ class ConfirmarPreviewRequest(BaseModel):
     preview_id: str
 
 
-def _rodar_parser(tipo: str, caminho: str, concurso: str, materia: str, arquivo_origem: str, origem: str):
+def _rodar_parser(tipo: str, caminho: str, concurso: str, materia: str, arquivo_origem: str, origem: str,
+                  tema: str = None):
     if tipo == 'apostila_combinada':
         return 'material_fonte', parse_apostila(caminho, concurso, arquivo_origem), []
+    if tipo == 'documento_livre':
+        if not materia:
+            raise HTTPException(status_code=400, detail='materia e obrigatoria pra esse tipo')
+        return 'material_fonte', parse_documento_livre(caminho, concurso, materia, arquivo_origem, tema), []
     if tipo == 'apostila_unica':
         if not materia:
             raise HTTPException(status_code=400, detail='materia e obrigatoria pra esse tipo')
@@ -467,7 +548,7 @@ def api_excluir_questoes_curadas(req: ExcluirIdsRequest):
 @app.post('/api/material/preview')
 def api_material_preview(
     file: UploadFile, tipo: str = Form(...), concurso: str = Form(...),
-    materia: str = Form(None), origem: str = Form(None),
+    materia: str = Form(None), origem: str = Form(None), tema: str = Form(None),
 ):
     if tipo not in TIPOS_MATERIAL_FONTE | TIPOS_QUESTOES:
         raise HTTPException(status_code=400, detail=f'tipo desconhecido: {tipo!r}')
@@ -475,19 +556,66 @@ def api_material_preview(
     if sufixo not in ('.pdf', '.docx'):
         raise HTTPException(status_code=400, detail='envie um arquivo .pdf ou .docx')
 
+    # sigla sempre no padrao do banco ("bb"/"Inss" passavam pela constraint (concurso, hash), que
+    # diferencia maiuscula, e duplicavam o estoque inteiro)
+    concurso = resolver_concurso(concurso.strip()).upper()
+    materia = (materia or '').strip() or None
+
     with tempfile.NamedTemporaryFile(delete=False, suffix=sufixo) as tmp:
         tmp.write(file.file.read())
         caminho_temporario = tmp.name
+    if tipo == 'apostila_docx_heading' and sufixo != '.docx':
+        os.remove(caminho_temporario)
+        raise HTTPException(status_code=400, detail='esse tipo e so para arquivo .docx - para PDF use "Apostila de uma matéria"')
     try:
-        tabela, registros, falhas = _rodar_parser(tipo, caminho_temporario, concurso, materia, file.filename, origem)
-    except (ValueError, MaterialNaoEncontrado) as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        try:
+            tabela, registros, falhas = _rodar_parser(
+                tipo, caminho_temporario, concurso, materia, file.filename, origem, (tema or '').strip() or None,
+            )
+        except ValueError:
+            if not (tipo == 'apostila_unica' and sufixo == '.docx'):
+                raise
+            registros = []
+        if not registros and tipo == 'apostila_unica' and sufixo == '.docx':
+            # .docx vira uma "pagina" so e o parser por Sumario nunca acha corpo depois dele -
+            # o Word marca os temas com estilo de titulo, que e o que o outro parser usa
+            tabela, registros, falhas = _rodar_parser(
+                'apostila_docx_heading', caminho_temporario, concurso, materia, file.filename, origem,
+            )
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 - PDF protegido/corrompido, PDF no tipo DOCX etc.
+        logging.exception('falha no parser %s', tipo)
+        raise HTTPException(
+            status_code=400,
+            detail=f'nao consegui ler esse arquivo com o tipo escolhido ({tipo}): {e}',
+        )
     finally:
         os.remove(caminho_temporario)
+
+    for r in registros:
+        if r.get('materia'):
+            r['materia'] = canonizar_materia(r['materia'])
+
+    if tabela == 'questoes':
+        # simulado antigo sem cabecalho de materia reconhecivel: materia ficava None e o
+        # "Confirmar" quebrava no meio (coluna obrigatoria) com parte ja gravada
+        sem_materia = [r for r in registros if not r.get('materia')]
+        if sem_materia and materia:
+            for r in sem_materia:
+                r['materia'] = materia
+        elif sem_materia:
+            registros = [r for r in registros if r.get('materia')]
+            falhas = list(falhas) + [
+                {'motivo': f'{len(sem_materia)} questoes sem materia identificada - preencha o campo Materia e refaca a pre-visualizacao'}
+            ]
 
     if not registros:
         raise HTTPException(status_code=400, detail='nenhum registro extraido desse arquivo')
 
+    while len(PREVIEWS) >= MAX_PREVIEWS:
+        # previa abandonada (Cancelar nao avisa o servidor) ficava na memoria pra sempre
+        PREVIEWS.pop(next(iter(PREVIEWS)))
     preview_id = str(uuid.uuid4())
     PREVIEWS[preview_id] = {'tabela': tabela, 'registros': registros}
     resumo = _resumo_material_fonte(registros) if tabela == 'material_fonte' else _resumo_questoes(registros)
@@ -499,9 +627,18 @@ def api_material_preview(
 
 @app.post('/api/material/confirmar')
 def api_material_confirmar(req: ConfirmarPreviewRequest):
-    preview = PREVIEWS.pop(req.preview_id, None)
+    preview = PREVIEWS.get(req.preview_id)
     if preview is None:
         raise HTTPException(status_code=404, detail='preview nao encontrado (pode ter expirado - refaca o upload)')
-    if preview['tabela'] == 'material_fonte':
-        return inserir_material_fonte(preview['registros'])
-    return inserir_questoes_curadas(preview['registros'])
+    try:
+        if preview['tabela'] == 'material_fonte':
+            resultado = inserir_material_fonte(preview['registros'])
+        else:
+            resultado = inserir_questoes_curadas(preview['registros'])
+    except Exception as e:  # noqa: BLE001
+        # previa fica guardada: o upsert ignora o que ja entrou, entao "Confirmar" de novo
+        # completa sem duplicar
+        logging.exception('falha ao gravar previa')
+        raise HTTPException(status_code=500, detail=f'erro ao gravar (pode clicar em Confirmar de novo): {e}')
+    PREVIEWS.pop(req.preview_id, None)
+    return resultado

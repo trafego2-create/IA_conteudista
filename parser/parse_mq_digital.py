@@ -10,6 +10,43 @@ def norm(s):
     return re.sub(r'\s+', ' ', s).strip()
 
 
+def _chave_moldura(linha):
+    return re.sub(r'\d+', '#', norm(linha))
+
+
+def remover_moldura_de_pagina(paginas):
+    """Cabecalho/rodape de pagina ("Português CESGRANRIO" + numero, "QUESTÕES COMENTADAS – X")
+    caia dentro do enunciado/alternativa sempre que a questao atravessava a pagina (achado real:
+    alternativa C = "1.524,00 Matemática Financeira CESGRANRIO 15"). Moldura = linha que aparece
+    entre as 3 primeiras ou 3 ultimas linhas nao vazias de pelo menos 30% das paginas (numero de
+    pagina vira '#', entao "15" e "16" contam como a mesma linha). So mexe no topo/fim de cada
+    pagina - linha igual no meio do texto (ex.: "Gabarito: C") nunca e tocada."""
+    if len(paginas) < 4:
+        return paginas
+    bordas = []
+    for texto in paginas:
+        linhas = [l for l in texto.splitlines() if l.strip()]
+        bordas.append({_chave_moldura(l) for l in linhas[:3] + linhas[-3:]})
+    contagem = {}
+    for chaves in bordas:
+        for k in chaves:
+            contagem[k] = contagem.get(k, 0) + 1
+    limite = max(3, int(len(paginas) * 0.3))
+    estrutura = re.compile(r'^(?:[A-E]\)|QUEST|COMENT|GABARITO|\(\s*\))', re.IGNORECASE)
+    moldura = {k for k, n in contagem.items() if n >= limite and not estrutura.match(k)}
+    if not moldura:
+        return paginas
+    limpas = []
+    for texto in paginas:
+        linhas = texto.splitlines()
+        idx = [i for i, l in enumerate(linhas) if l.strip()]
+        borda = set(idx[:3] + idx[-3:])
+        limpas.append('\n'.join(
+            l for i, l in enumerate(linhas) if not (i in borda and _chave_moldura(l) in moldura)
+        ))
+    return limpas
+
+
 def load_text(path):
     if path.lower().endswith('.docx'):
         if docx is None:
@@ -17,7 +54,7 @@ def load_text(path):
         documento = docx.Document(path)
         return '\n'.join(p.text for p in documento.paragraphs)
     reader = pypdf.PdfReader(path)
-    return '\n'.join((p.extract_text() or '') for p in reader.pages)
+    return '\n'.join(remover_moldura_de_pagina([(p.extract_text() or '') for p in reader.pages]))
 
 
 NUMERO_QUEBRADO_RE = re.compile(r'(QUEST[AÃ]O\s*\d+) (\d+)(?=\s*[:.\-–])', re.IGNORECASE)
@@ -121,16 +158,52 @@ QUESTAO_ENUNCIADO_RE = re.compile(
     # numero inteiro a ser consumido antes de checar o lookahead.
     # O lookahead em si evita casar com o cabecalho "QUESTAO NN\nCOMENTARIO:"
     # do bloco de comentarios (mesmo padrao de numero, contexto diferente).
-    r'QUEST[AÃ]O\s*0*(\d+)\b(?!\s*[:.\-–]?\s*\n\s*COMENT[AÁ]RIO)\s*[:.\-–]?\s*(?:\(([^)]*)\))?\s*',
+    # O lookahead vale com ou sem quebra de linha ("QUESTAO 22 COMENTARIO:" na mesma linha
+    # tambem aparece). A banca entre parenteses e separada em separar_banca().
+    r'QUEST[AÃ]O\s*0*(\d+)\b(?!\s*[:.\-–]?\s*COMENT[AÁ]RIO)\s*[:.\-–]?\s*',
     re.IGNORECASE,
 )
+ALTERNATIVA_ANTES_DO_FECHA_RE = re.compile(r'\n\s*[A-E]$')
+TEM_MINUSCULA_RE = re.compile(r'[a-zà-ú]')
+
+
+def separar_banca(bloco):
+    """'(VUNESP - 2019 - CARGO) Enunciado...' -> ('VUNESP - 2019 - CARGO', 'Enunciado...').
+    A banca as vezes nao fecha o parentese ("( VUNESP – 2019 - SEDUC-SP -\\nSUPERVISOR DE
+    ENSINO\\nHilário...") - procurar o ')' sem limite engolia o enunciado inteiro ate o ')' do
+    "A)" e a alternativa A ia parar no enunciado (37 questoes reais). Aceita o ')' se estiver
+    perto (ate 250 chars / 4 linhas) e nao for o de uma alternativa; senao a banca e a 1a linha
+    mais as linhas seguintes sem minuscula (cargo em caixa alta, ano)."""
+    s = bloco.lstrip()
+    if not s.startswith('('):
+        return None, bloco
+    fecha = s.find(')')
+    if 0 < fecha <= 250 and s.count('\n', 0, fecha) <= 3 and not ALTERNATIVA_ANTES_DO_FECHA_RE.search(s[:fecha]):
+        return norm(s[1:fecha]) or None, s[fecha + 1:]
+    linhas = s[1:].split('\n')
+    usadas = 1
+    while usadas < len(linhas) and usadas < 3 and linhas[usadas].strip() and not TEM_MINUSCULA_RE.search(linhas[usadas]):
+        usadas += 1
+    return norm(' '.join(linhas[:usadas])) or None, '\n'.join(linhas[usadas:])
 QUESTAO_COMENTARIO_RE = re.compile(
     # pontuacao apos "QUESTAO NN", "COMENTARIO(S)" e "GABARITO" varia entre arquivos (":" as
-    # vezes presente, as vezes nao) - todos os 3 pontos ficam opcionais, tolerando as duas formas
-    r'QUEST[AÃ]O\s*0*(\d+)\s*[:.\-–]?\s*\n\s*COMENT[AÁ]RIOS?\s*:?\s*(.*?)\n\s*GABARITO\s*:?\s*([^\n]+)',
+    # vezes presente, as vezes nao) - todos os 3 pontos ficam opcionais, tolerando as duas formas.
+    # Sem \s* antes do grupo do comentario: quando o comentario e vazio no PDF (era imagem), o
+    # \s* engolia a quebra antes do "GABARITO A" e o casamento ia ate o GABARITO da questao
+    # seguinte - a questao ficava com comentario E gabarito da proxima (achado real: Word/mala
+    # direta gravada com gabarito B, o certo e D).
+    r'QUEST[AÃ]O\s*0*(\d+)\s*[:.\-–]?\s*\n\s*COMENT[AÁ]RIOS?[ \t]*:?(.*?)\n\s*GABARITO\s*:?\s*([^\n]+)',
     re.IGNORECASE | re.DOTALL,
 )
+FIM_DE_ENUNCIADO_RE = re.compile(
+    # a ultima questao antes do bloco de comentarios nao tem "proxima questao" pra limitar o
+    # bloco - sem esse corte o enunciado invadia os comentarios e as linhas "A) INCORRETA..."
+    # viravam alternativas (achado real: id 674/966)
+    r'\n\s*COMENT[AÁ]RIOS?\s*:?\s*\n|QUEST[AÃ]O\s*\d+\s*[:.\-–]?\s*COMENT[AÁ]RIO',
+    re.IGNORECASE,
+)
 ALTERNATIVA_MARCADOR_RE = re.compile(r'^([A-E])\)\s*', re.MULTILINE)
+ALTERNATIVA_INLINE_RE = re.compile(r'(?<=[ \t])([A-E])\)[ \t]+')
 CERTO_ERRADO_RE = re.compile(r'\(\s*\)\s*Certo', re.IGNORECASE)
 
 
@@ -142,12 +215,25 @@ def extrair_alternativas(bloco):
     marcadores = list(ALTERNATIVA_MARCADOR_RE.finditer(bloco))
     if len(marcadores) < 3:
         return None, None
+    # alternativas curtas em duas colunas saem do PDF como "A) 50%. D) 62,5%." na mesma linha:
+    # so o marcador de inicio de linha era visto, D/E grudavam em A/B (134 questoes reais).
+    # Letra faltando que aparece UMA vez no meio da linha, depois do primeiro marcador, entra.
+    letras = {m.group(1) for m in marcadores}
+    faltando = [l for l in 'ABCDE' if l not in letras]
+    for letra in faltando:
+        inline = [m for m in ALTERNATIVA_INLINE_RE.finditer(bloco, marcadores[0].start())
+                  if m.group(1) == letra]
+        if len(inline) == 1:
+            marcadores.append(inline[0])
+    marcadores.sort(key=lambda m: m.start())
     alternativas = {}
     for i, m in enumerate(marcadores):
         letra = m.group(1)
+        if letra in alternativas:
+            return None, None
         fim = marcadores[i + 1].start() if i + 1 < len(marcadores) else len(bloco)
         alternativas[letra] = norm(bloco[m.end():fim])
-    return marcadores[0].start(), alternativas
+    return marcadores[0].start(), dict(sorted(alternativas.items()))
 
 
 def parse_enunciados(body):
@@ -156,10 +242,13 @@ def parse_enunciados(body):
     registros = []
     for i, m in enumerate(matches):
         numero = int(m.group(1))
-        banca_ano = norm(m.group(2)) if m.group(2) else None
         start = m.end()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
         bloco = body[start:end]
+        corte = FIM_DE_ENUNCIADO_RE.search(bloco)
+        if corte:
+            bloco = bloco[:corte.start()]
+        banca_ano, bloco = separar_banca(bloco)
 
         formato = None
         enunciado = bloco

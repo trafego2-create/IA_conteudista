@@ -4,7 +4,9 @@ import json
 import os
 import random
 import re
+import time
 import unicodedata
+from functools import wraps
 from datetime import datetime, timezone
 
 from openai import OpenAI
@@ -124,11 +126,26 @@ MATERIA_CANONICA = {
 }
 
 
+_CONECTIVOS = {'e', 'de', 'da', 'do', 'das', 'dos', 'a', 'o'}
+
+
+def _sem_conectivos(texto_norm: str) -> str:
+    return ' '.join(t for t in texto_norm.split() if t not in _CONECTIVOS)
+
+
+_MATERIA_CANONICA_SEM_CONECTIVOS = {_sem_conectivos(k): v for k, v in MATERIA_CANONICA.items()}
+
+
 def canonizar_materia(materia: str) -> str:
-    """Nome unico da materia (ver MATERIA_CANONICA); nome fora do mapa volta como veio."""
+    """Nome unico da materia (ver MATERIA_CANONICA); nome fora do mapa volta como veio.
+    Conectivo nao conta: o modelo do chat escreveu "Raciocínio Lógico e Matemático" e o simulado
+    respondeu "sem estoque de RLM" com 223 aprovadas."""
     if not materia:
         return materia
-    return MATERIA_CANONICA.get(_normalizar_texto(materia), materia.strip())
+    chave = _normalizar_texto(materia)
+    return (MATERIA_CANONICA.get(chave)
+            or _MATERIA_CANONICA_SEM_CONECTIVOS.get(_sem_conectivos(chave))
+            or materia.strip())
 
 
 def _buscar_todas(consulta) -> list:
@@ -138,11 +155,41 @@ def _buscar_todas(consulta) -> list:
     precisa vir com order() de coluna unica (id) pra paginacao nao pular/repetir linha."""
     linhas, off = [], 0
     while True:
-        r = consulta.range(off, off + 999).execute()
+        for tentativa in range(3):
+            try:
+                r = consulta.range(off, off + 999).execute()
+                break
+            except Exception as e:  # noqa: BLE001
+                # statement timeout (57014) intermitente com o banco carregado: tenta de novo
+                if '57014' not in str(e) or tentativa == 2:
+                    raise
+                time.sleep(1 + tentativa)
         linhas += r.data
         if len(r.data) < 1000:
             return linhas
         off += 1000
+
+
+_CACHE_LISTAS: dict = {}
+_CACHE_TTL = 300
+
+
+def _em_cache(chave, calcular):
+    """Listas de temas/materias mudam so quando entra/sai material ou muda status - cada pedido do
+    chat consultava o banco inteiro de novo (2-3 vezes por mensagem)."""
+    agora = time.time()
+    if chave in _CACHE_LISTAS and agora - _CACHE_LISTAS[chave][0] < _CACHE_TTL:
+        return _CACHE_LISTAS[chave][1]
+    valor = calcular()
+    _CACHE_LISTAS[chave] = (agora, valor)
+    return valor
+
+
+def limpar_cache_listas():
+    _CACHE_LISTAS.clear()
+
+
+TRECHO_MINIMO = 300
 
 
 def _materia_tem_apostila(materia: str, materias_apostila: set) -> bool:
@@ -156,7 +203,11 @@ def _materia_tem_apostila(materia: str, materias_apostila: set) -> bool:
 
 
 def resolver_concurso(concurso: str) -> str:
-    return ALIAS_CONCURSO.get(_normalizar_texto(concurso), concurso)
+    """Sigla do banco (sempre maiuscula). As consultas usam igualdade: ilike impedia o uso de
+    indice e a consulta de temas dava statement timeout intermitente (achado 11/11)."""
+    if not concurso:
+        return concurso
+    return ALIAS_CONCURSO.get(_normalizar_texto(concurso), concurso).strip().upper()
 
 SYSTEM_PROMPT_MESTRE_QUESTOES = """Você é um conteudista especializado em concursos públicos, escrevendo questões
 comentadas no padrão da plataforma Aprova Sim, com o mesmo nível de profundidade
@@ -183,7 +234,7 @@ REGRAS OBRIGATÓRIAS:
    por humano). Nunca copie seu conteúdo nem cite a lei mencionada nele - a
    única fonte válida de citação continua sendo o TRECHO.
 5. Fórmulas, equações, frações, matrizes, expressões químicas e qualquer notação
-   matemática devem estar em LaTeX: delimitador $...$ para notação dentro de uma
+   matemática devem estar em LaTeX: delimitador \\( ... \\) (nunca $...$: valor em reais "R$" quebraria a exibição) para notação dentro de uma
    frase, $$...$$ quando a fórmula ocupa a linha inteira sozinha. Nunca escreva
    fórmula como texto puro (ex.: "S_n = n/2(a_1+a_n)") quando ela pode ser LaTeX
    (ex.: "$S_n = \\frac{n}{2}(a_1 + a_n)$"). Matrizes sempre com colchetes, usando
@@ -260,7 +311,7 @@ REGRAS OBRIGATÓRIAS:
    única fonte válida de citação continua sendo o TRECHO.
 6. Fórmulas, equações, frações, matrizes, expressões químicas e qualquer notação
    matemática (no enunciado, nas alternativas ou no comentário) devem estar em
-   LaTeX: delimitador $...$ para notação dentro de uma frase, $$...$$ quando a
+   LaTeX: delimitador \\( ... \\) (nunca $...$: valor em reais "R$" quebraria a exibição) para notação dentro de uma frase, $$...$$ quando a
    fórmula ocupa a linha inteira sozinha. Nunca escreva fórmula como texto puro
    (ex.: "S_n = n/2(a_1+a_n)") quando ela pode ser LaTeX (ex.: "$S_n =
    \\frac{n}{2}(a_1 + a_n)$"). Matrizes sempre com colchetes, usando
@@ -337,14 +388,17 @@ REGRAS OBRIGATÓRIAS:
 3. A pergunta deve ter resposta objetiva e curta (não é questão certo/errado nem
    de múltipla escolha - é flashcard).
 4. Fórmulas, equações, frações, matrizes, expressões químicas e qualquer notação
-   matemática devem estar em LaTeX: delimitador $...$ para notação dentro de uma
+   matemática devem estar em LaTeX: delimitador \\( ... \\) (nunca $...$: valor em reais "R$" quebraria a exibição) para notação dentro de uma
    frase, $$...$$ quando a fórmula ocupa a linha inteira sozinha. Matrizes sempre
    com colchetes, usando \\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}. NÃO use LaTeX pra
    número inteiro solto, letra isolada ou unidade de medida simples (ex.: 10, 50 kg, 20 m/s) -
    só pra fórmula/equação/fração/matriz/expressão que realmente precise de formatação especial.
 5. O flashcard vai direto para o aluno, que NÃO vê o TRECHO. Nunca mencione "trecho", "texto
-   fornecido", "material" ou qualquer referência à fonte que você recebeu. Atribua a citação à
-   norma de onde ela vem quando o TRECHO identificar o dispositivo.
+   fornecido", "material", "o texto deixa claro", "conforme a classificação apresentada" ou
+   qualquer referência à fonte que você recebeu. Atribua a citação à norma de onde ela vem
+   quando o TRECHO identificar o dispositivo. Nas citações, use a grafia normal do texto legal:
+   o TRECHO às vezes destaca palavras em CAIXA ALTA (ex.: "A LEI PENAL NÃO RETROAGIRÁ");
+   transcreva com letras normais ("a lei penal não retroagirá"), mantendo as mesmas palavras.
 6. Gere só um objeto JSON no formato de saída abaixo, sem texto fora do JSON.
 
 FORMATO DE SAÍDA (JSON):
@@ -543,14 +597,95 @@ def embaralhar_alternativas(questao: dict) -> None:
             questao[campo] = _remapear_letras_alternativas(texto_campo, mapa_letras)
 
 
+# Referencia a letra de alternativa no comentario/resolucao. So letra MAIUSCULA: "item a item",
+# "a alternativa a ser marcada" e "cada opção e compare" sao texto comum, nao referencia (o
+# padrao antigo aceitava minuscula e corrompia essas frases). Tres formas, numa passada so:
+#  1) palavra-chave + lista: "alternativa C", "as alternativas A e B", "letra D", "gabarito: E",
+#     "a resposta correta é a C" (o padrao antigo so via o singular sem lista);
+#  2) rotulo no inicio da linha ou depois de pontuacao: "A) Incorreta. ... B) Correta." - o estilo
+#     mais comum de comentario de banca, que ficava com as letras antigas (achado real 10/11:
+#     comentario explicando "A) falsificacao de documento particular" com a A sendo "fato atipico");
+#  3) letra entre parenteses: "(B) afirmar que...".
 _PADRAO_REFERENCIA_LETRA = re.compile(
-    r'((?:[Aa]lternativa|[Ll]etra|[Oo]p[cç][aã]o|[Ii]tem)\s+)([A-Ea-e])\b'
+    r'(?P<kw>(?i:\b(?:alternativas?|letras?|op[cç](?:[aã]o|[oõ]es)|itens?|assertivas?|gabarito|'
+    r'resposta)\b(?:\s+(?:correta|certa|incorreta|errada|adequada|verdadeira|falsa)s?)?)'
+    r'\s*(?::|=|(?:é|seria|são)(?:\s+(?:a|as|o))?)?\s*)'
+    r'(?P<lista>[A-E](?:\s*(?:,|\be\b|\bou\b)\s*[A-E])*)(?![A-Za-zÀ-ú])'
+    r'|(?P<rot>(?m:^)[ \t]*(?:[-•*][ \t]*)?\(?|(?<=[.;:!?])[ \t]+\(?)(?P<letra>[A-E])(?=\)|:[ \t]|[ \t][-–—][ \t])'
+    r'|(?P<par>\()(?P<letra2>[A-E])(?=\))'
 )
 
 
+# Depois de remapear, o comentario nao pode apontar outra letra como correta (se apontar, o
+# remapeamento nao pegou alguma forma de escrever e o card ficaria contraditorio).
+_PADRAO_LETRA_CORRETA = re.compile(
+    r'(?i:\b(?:alternativa|resposta|op[cç][aã]o|letra)\s+(?:correta|certa)\s+(?:é|seria)\s+(?:a\s+)?)([A-E])(?![A-Za-zÀ-ú])'
+    r'|(?i:\b(?:alternativa|letra|resposta\s+correta\s+é\s+a)\b)\s*:?\s*([A-E])(?![A-Za-zÀ-ú])'
+    r'(?=[^.\n]{0,30}\b(?i:é\s+a\s+correta|está\s+correta|correta\b|gabarito))'
+    r'|(?i:\bgabarito\b)\s*:?\s*(?:é\s+(?:a\s+)?)?(?:letra\s+|alternativa\s+)?([A-E])(?![A-Za-zÀ-ú])'
+)
+_PADRAO_ROTULO_CORRETA = re.compile(
+    r'(?:(?m:^)[ \t]*(?:[-•*][ \t]*)?|(?<=[.;:!?])[ \t]+)\(?([A-E])(?:\)|:|[ \t][-–—])\s*(?i:correta|certa)\b'
+)
+# "assinale a INCORRETA/EXCETO": ai "A) Correta." quer dizer que a afirmacao A e verdadeira, ou
+# seja NAO e a resposta - rotulo so serve de indicio quando a questao pede a correta
+_PEDE_INCORRETA = re.compile(r'(?i)\b(?:incorret|errad|exceto|falsa|não\s+(?:é|está|corresponde|se\s+aplica))')
+
+
+def problemas_questao_curada(r: dict) -> list:
+    """O que impede uma questao de material oficial de ir direto pro simulado (fica pendente pra
+    alguem olhar): alternativa que era imagem no PDF (vazia), alternativas faltando/repetidas,
+    comentario vazio (era imagem) ou comentario que aponta outra letra como correta (erro do
+    proprio material - achado real: 'A) Correta ... Gabarito: B' no PDF do MPSP)."""
+    problemas = []
+    if r.get('formato') == 'abcde':
+        alternativas = r.get('alternativas') or {}
+        if sorted(alternativas) not in (list('ABCDE'), list('ABCD')):
+            problemas.append('alternativas incompletas')
+        valores = [re.sub(r'\s+', ' ', (v or '').strip().lower()) for v in alternativas.values()]
+        if any(not v for v in valores):
+            problemas.append('alternativa vazia')
+        elif len(set(valores)) < len(valores):
+            problemas.append('alternativas repetidas')
+        if letra_contradiz_gabarito(r):
+            problemas.append('comentario contradiz gabarito')
+    if not (r.get('comentario') or '').strip():
+        problemas.append('comentario vazio')
+    return problemas
+
+
+def letra_contradiz_gabarito(questao: dict) -> str:
+    """Letra que o comentario aponta como correta e nao e o gabarito, ou ''."""
+    gabarito = questao.get('gabarito')
+    pede_incorreta = bool(_PEDE_INCORRETA.search(questao.get('enunciado') or ''))
+    for campo in ('comentario', 'resolucao'):
+        texto = questao.get(campo) or ''
+        if not pede_incorreta:
+            for m in _PADRAO_LETRA_CORRETA.finditer(texto):
+                letra = next(g for g in m.groups() if g)
+                if letra != gabarito:
+                    return letra
+            rotulos = {m.group(1) for m in _PADRAO_ROTULO_CORRETA.finditer(texto)}
+            if len(rotulos) == 1 and gabarito not in rotulos:
+                return rotulos.pop()
+        else:
+            for m in re.finditer(r'(?i:\bgabarito\b)\s*:?\s*(?:é\s+(?:a\s+)?)?(?:letra\s+|alternativa\s+)?([A-E])(?![A-Za-zÀ-ú])', texto):
+                if m.group(1) != gabarito:
+                    return m.group(1)
+    return ''
+
+
 def _remapear_letras_alternativas(texto: str, mapa_letras: dict) -> str:
+    def trocar(letra):
+        return mapa_letras.get(letra, letra)
+
     def substituir(m):
-        return m.group(1) + mapa_letras.get(m.group(2).upper(), m.group(2))
+        if m.group('kw') is not None:
+            lista = re.sub(r'[A-E]', lambda x: trocar(x.group(0)), m.group('lista'))
+            return m.group('kw') + lista
+        if m.group('rot') is not None:
+            return m.group('rot') + trocar(m.group('letra'))
+        return m.group('par') + trocar(m.group('letra2'))
     return _PADRAO_REFERENCIA_LETRA.sub(substituir, texto)
 
 
@@ -598,7 +733,7 @@ def buscar_exemplo_calibracao(supabase, concurso: str, materia: str, formato: st
         .eq('formato', formato)
     )
     if concurso:
-        consulta = consulta.ilike('concurso', concurso)
+        consulta = consulta.eq('concurso', resolver_concurso(concurso))
     resultado = consulta.limit(1).execute()
     if not resultado.data:
         return ''
@@ -707,8 +842,12 @@ def gerar_questao(
     materia = canonizar_materia(materia)
     consulta_fonte = supabase.table('material_fonte').select('*').eq('materia', materia).eq('tema', tema)
     if concurso:
-        consulta_fonte = consulta_fonte.ilike('concurso', resolver_concurso(concurso))
+        consulta_fonte = consulta_fonte.eq('concurso', resolver_concurso(concurso))
     fonte = consulta_fonte.limit(1).execute()
+    if fonte.data and len((fonte.data[0].get('trecho') or '').strip()) < TRECHO_MINIMO:
+        # sobra do parser de apostila (achado real: "Pronome" com 10 caracteres, "MEDIDAS DE"
+        # com 10) - sem conteudo nenhum o modelo inventa tudo
+        raise MaterialNaoEncontrado(f'trecho de material_fonte curto demais para materia={materia!r} tema={tema!r}')
     if fonte.data:
         registro = fonte.data[0]
         trecho = registro['trecho']
@@ -726,7 +865,7 @@ def gerar_questao(
             .eq('origem', 'banco_real').eq('status', 'aprovada').eq('materia', materia).eq('tema', tema)
         )
         if concurso:
-            consulta_real = consulta_real.ilike('concurso', resolver_concurso(concurso))
+            consulta_real = consulta_real.eq('concurso', resolver_concurso(concurso))
         reais = [r for r in consulta_real.execute().data if r.get('comentario')]
         if not reais:
             raise MaterialNaoEncontrado(
@@ -797,6 +936,12 @@ def gerar_questao(
     elif cita_fonte:
         status = 'rejeitada'
         motivo_rejeicao = f'texto se refere a fonte interna em vez de ser autonomo: {cita_fonte!r}'
+    elif formato_resolvido == 'abcde' and letra_contradiz_gabarito(questao):
+        status = 'rejeitada'
+        motivo_rejeicao = (
+            f"comentario aponta a alternativa {letra_contradiz_gabarito(questao)} como correta, "
+            f"mas o gabarito e {questao.get('gabarito')}"
+        )
     else:
         status = 'pendente_revisao'
         motivo_rejeicao = None
@@ -839,7 +984,7 @@ def listar_temas(concurso: str) -> list[tuple]:
     linhas_fonte = _buscar_todas(
         supabase.table('material_fonte')
         .select('materia, tema, ordem')
-        .ilike('concurso', resolver_concurso(concurso))
+        .eq('concurso', resolver_concurso(concurso))
         .order('materia')
         .order('ordem')
         .order('id')
@@ -858,7 +1003,7 @@ def listar_temas(concurso: str) -> list[tuple]:
         .select('materia, tema')
         .eq('origem', 'banco_real')
         .eq('status', 'aprovada')
-        .ilike('concurso', resolver_concurso(concurso))
+        .eq('concurso', resolver_concurso(concurso))
         .order('id')
     )
     materias_apostila = {m for m, _ in temas}
@@ -887,7 +1032,7 @@ def listar_materias_geracao(concurso: str) -> list:
     linhas_fonte = _buscar_todas(
         supabase.table('material_fonte')
         .select('materia')
-        .ilike('concurso', resolver_concurso(concurso))
+        .eq('concurso', resolver_concurso(concurso))
         .order('id')
     )
     materias = {linha['materia'] for linha in linhas_fonte}
@@ -897,7 +1042,7 @@ def listar_materias_geracao(concurso: str) -> list:
         .select('materia')
         .eq('origem', 'banco_real')
         .eq('status', 'aprovada')
-        .ilike('concurso', resolver_concurso(concurso))
+        .eq('concurso', resolver_concurso(concurso))
         .order('id')
     )
     materias_apostila = set(materias)
@@ -938,15 +1083,33 @@ def gerar_lote(
             )
         temas = temas_filtrados
 
+    # ordem aleatoria dos temas: sem isso "gere 10 do INSS" saia todo da 1a materia em ordem
+    # alfabetica e repetir o pedido caia sempre nos mesmos temas
+    temas = list(temas)
+    random.shuffle(temas)
     resultados = []
     falhas = []
-    for materia, tema in itertools.islice(itertools.cycle(temas), quantidade):
+    sem_material = set()
+    tentativas = 0
+    for materia, tema in itertools.cycle(temas):
+        if len(resultados) + len(falhas) >= quantidade or tentativas >= quantidade + len(temas):
+            break
+        if len(sem_material) == len(temas):
+            break
+        if (materia, tema) in sem_material:
+            continue
+        tentativas += 1
         try:
             resultados.append(gerar_questao(
                 materia, tema, produto, model, concurso=concurso, formato=formato, instrucoes=instrucoes,
             ))
+        except MaterialNaoEncontrado:
+            # tema sem conteudo utilizavel: pula pro proximo em vez de gastar a vaga do lote
+            sem_material.add((materia, tema))
         except Exception as e:
             falhas.append({'materia': materia, 'tema': tema, 'erro': str(e)})
+    if not resultados and not falhas and sem_material:
+        falhas.append({'materia': materia, 'tema': None, 'erro': 'nenhum tema com conteudo utilizavel'})
 
     return {
         'concurso': concurso,
@@ -989,7 +1152,12 @@ def _prioridade_reuso(questao: dict):
 
 
 def _candidatas_aprovadas(supabase, concurso: str, materia: str = None, formato: str = None) -> list:
-    consulta = supabase.table('questoes').select('*').ilike('concurso', resolver_concurso(concurso)).eq('status', 'aprovada')
+    # revisao_farol e flashcard (pergunta + resposta livre, sem alternativas): aprovado no chat,
+    # entrava no simulado como se fosse questao
+    consulta = (
+        supabase.table('questoes').select('*').eq('concurso', resolver_concurso(concurso))
+        .eq('status', 'aprovada').neq('origem', 'revisao_farol')
+    )
     if materia:
         # canonizar resolve abreviacao/apelido ("RLM", "Dir Penal", "Língua Portuguesa"); ilike
         # sem coringa cobre o resto (so maiuscula/minuscula diferente)
@@ -997,6 +1165,9 @@ def _candidatas_aprovadas(supabase, concurso: str, materia: str = None, formato:
     if formato:
         consulta = consulta.eq('formato', formato)
     candidatas = _buscar_todas(consulta.order('id'))
+    # sorteio de verdade: embaralha antes e o sort estavel so separa por uso. Sem isso "simulado
+    # de 20" pegava as 20 nunca usadas de menor id - questoes seguidas do mesmo arquivo/tema
+    random.shuffle(candidatas)
     candidatas.sort(key=_prioridade_reuso)
     return candidatas
 
@@ -1020,7 +1191,7 @@ def listar_materias(concurso: str) -> list:
     linhas = _buscar_todas(
         supabase.table('questoes')
         .select('materia')
-        .ilike('concurso', resolver_concurso(concurso))
+        .eq('concurso', resolver_concurso(concurso))
         .eq('status', 'aprovada')
         .order('id')
     )
@@ -1070,6 +1241,13 @@ def sortear_simulado_estratificado(concurso: str, distribuicao: dict, formato: s
     (opcional) restringe a 'certo_errado' ou 'abcde', aplicado igual em todas as materias."""
     supabase = get_supabase()
 
+    # "Português" e "Língua Portuguesa" na mesma distribuicao sorteavam as mesmas questoes duas vezes
+    somada = {}
+    for materia, quantidade in distribuicao.items():
+        chave = canonizar_materia(materia)
+        somada[chave] = somada.get(chave, 0) + int(quantidade)
+    distribuicao = somada
+
     candidatas_por_materia = {}
     faltando = []
     for materia, quantidade in distribuicao.items():
@@ -1115,16 +1293,10 @@ def listar_material_fonte(concurso: str = None, materia: str = None) -> list:
     supabase = get_supabase()
     consulta = supabase.table('material_fonte').select('*')
     if concurso:
-        consulta = consulta.ilike('concurso', concurso)
+        consulta = consulta.eq('concurso', resolver_concurso(concurso))
     if materia:
         consulta = consulta.ilike('materia', canonizar_materia(materia))
-    linhas, off = [], 0
-    while True:
-        r = consulta.range(off, off + 999).execute()
-        linhas += r.data
-        if len(r.data) < 1000:
-            break
-        off += 1000
+    linhas = _buscar_todas(consulta.order('id'))
     resultado = []
     for linha in linhas:
         linha = dict(linha)
@@ -1146,9 +1318,12 @@ def excluir_material_fonte(ids: list) -> list:
     if not ids:
         return []
     supabase = get_supabase()
-    apagadas = supabase.table('material_fonte').select('*').in_('id', ids).execute().data
-    if apagadas:
-        supabase.table('material_fonte').delete().in_('id', ids).execute()
+    apagadas = []
+    for i in range(0, len(ids), 200):
+        apagadas += supabase.table('material_fonte').select('*').in_('id', ids[i:i + 200]).execute().data
+    ids_validos = [linha['id'] for linha in apagadas]
+    for i in range(0, len(ids_validos), 200):
+        supabase.table('material_fonte').delete().in_('id', ids_validos[i:i + 200]).execute()
     return apagadas
 
 
@@ -1180,18 +1355,12 @@ def listar_questoes_curadas(concurso: str = None, materia: str = None, origem: s
     )
     consulta = consulta.in_('origem', [origem] if origem else list(ORIGENS_CURADAS))
     if concurso:
-        consulta = consulta.ilike('concurso', concurso)
+        consulta = consulta.eq('concurso', resolver_concurso(concurso))
     if materia:
         consulta = consulta.ilike('materia', canonizar_materia(materia))
     if status:
         consulta = consulta.eq('status', status)
-    linhas, off = [], 0
-    while True:
-        r = consulta.range(off, off + 999).execute()
-        linhas += r.data
-        if len(r.data) < 1000:
-            break
-        off += 1000
+    linhas = _buscar_todas(consulta.order('id'))
     for linha in linhas:
         if linha.get('enunciado') and len(linha['enunciado']) > 200:
             linha['enunciado'] = linha['enunciado'][:200] + '...'
@@ -1206,12 +1375,15 @@ def excluir_questoes_curadas(ids: list) -> list:
     if not ids:
         return []
     supabase = get_supabase()
-    apagadas = (
-        supabase.table('questoes').select('*').in_('id', ids).in_('origem', list(ORIGENS_CURADAS)).execute().data
-    )
+    apagadas = []
+    for i in range(0, len(ids), 200):
+        apagadas += (
+            supabase.table('questoes').select('*').in_('id', ids[i:i + 200])
+            .in_('origem', list(ORIGENS_CURADAS)).execute().data
+        )
     ids_validos = [linha['id'] for linha in apagadas]
-    if ids_validos:
-        supabase.table('questoes').delete().in_('id', ids_validos).execute()
+    for i in range(0, len(ids_validos), 200):
+        supabase.table('questoes').delete().in_('id', ids_validos[i:i + 200]).execute()
     return apagadas
 
 
@@ -1227,7 +1399,7 @@ def inserir_questoes_curadas(registros: list) -> dict:
     for registro in registros:
         registro = dict(registro)
         registro['materia'] = canonizar_materia(registro.get('materia'))
-        registro['status'] = 'pendente_revisao' if depende_de_imagem(registro) else 'aprovada'
+        registro['status'] = 'pendente_revisao' if (depende_de_imagem(registro) or problemas_questao_curada(registro)) else 'aprovada'
         preparados.append(registro)
 
     supabase = get_supabase()
@@ -1241,3 +1413,40 @@ def inserir_questoes_curadas(registros: list) -> dict:
         )
         inseridos += len(resultado.data)
     return {'inseridos': inseridos, 'duplicados': len(preparados) - inseridos}
+
+
+# ---------------------------------------------------------------------------------------------
+# cache das listas (definido no fim: as funcoes do modulo chamam listar_temas etc. pelo nome
+# global, entao passam a usar a versao com cache sem mudar nada nelas)
+_listar_temas_banco = listar_temas
+_listar_materias_geracao_banco = listar_materias_geracao
+_listar_materias_banco = listar_materias
+
+
+def listar_temas(concurso: str) -> list[tuple]:
+    return list(_em_cache(('temas', resolver_concurso(concurso)), lambda: _listar_temas_banco(concurso)))
+
+
+def listar_materias_geracao(concurso: str) -> list:
+    return list(_em_cache(('materias_geracao', resolver_concurso(concurso)), lambda: _listar_materias_geracao_banco(concurso)))
+
+
+def listar_materias(concurso: str) -> list:
+    return list(_em_cache(('materias', resolver_concurso(concurso)), lambda: _listar_materias_banco(concurso)))
+
+
+def _limpa_cache_depois(funcao):
+    @wraps(funcao)
+    def envolvida(*args, **kwargs):
+        try:
+            return funcao(*args, **kwargs)
+        finally:
+            limpar_cache_listas()
+    return envolvida
+
+
+inserir_material_fonte = _limpa_cache_depois(inserir_material_fonte)
+inserir_questoes_curadas = _limpa_cache_depois(inserir_questoes_curadas)
+excluir_material_fonte = _limpa_cache_depois(excluir_material_fonte)
+excluir_questoes_curadas = _limpa_cache_depois(excluir_questoes_curadas)
+revisar_questao = _limpa_cache_depois(revisar_questao)

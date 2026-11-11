@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
 
-from core import canonizar_materia, get_supabase  # noqa: E402
+from core import canonizar_materia, get_supabase, problemas_questao_curada  # noqa: E402
 from importar_simulados import depende_de_imagem  # noqa: E402
 
 CAMPOS_TABELA = (
@@ -24,7 +24,7 @@ def carregar_registros(path):
         registros = json.load(f)
     for r in registros:
         r['materia'] = canonizar_materia(r.get('materia'))
-        r['status'] = 'pendente_revisao' if depende_de_imagem(r) else 'aprovada'
+        r['status'] = 'pendente_revisao' if (depende_de_imagem(r) or problemas_questao_curada(r)) else 'aprovada'
     return [{k: r[k] for k in CAMPOS_TABELA} for r in registros]
 
 

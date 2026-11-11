@@ -320,6 +320,44 @@ def parse_apostila_docx_por_heading(path, concurso, materia, arquivo_origem):
     return registros
 
 
+TAMANHO_PARTE_DOCUMENTO = 8000
+
+
+def parse_documento_livre(path, concurso, materia, arquivo_origem, tema=None):
+    """Material sem Sumario (lei nova, material interno, conteudo que nao segue o padrao das
+    apostilas Esquematizada) - pedido real do time de Produto: gerar questao de conteudo que
+    "nao se acha na internet". Sem Sumario nao da pra ancorar tema, entao o texto vira partes de
+    ~8 mil caracteres cortadas em fim de paragrafo; o tema e o informado (ou o nome do arquivo)
+    + "(parte N)". Cada parte vira um trecho de material_fonte como qualquer apostila."""
+    texto = '\n'.join(load_pages(path))
+    paragrafos = [norm(p) for p in re.split(r'\n\s*\n|(?<=[.:;!?])\s*\n', texto)]
+    paragrafos = [p for p in paragrafos if p]
+    if not paragrafos:
+        raise ValueError('nenhum texto extraido do arquivo (PDF escaneado/imagem?)')
+    partes, atual = [], ''
+    for p in paragrafos:
+        if atual and len(atual) + len(p) + 1 > TAMANHO_PARTE_DOCUMENTO:
+            partes.append(atual)
+            atual = ''
+        atual = f'{atual} {p}'.strip()
+    if atual:
+        partes.append(atual)
+    base = norm(tema or '') or re.sub(r'\.(pdf|docx)$', '', arquivo_origem or 'Documento', flags=re.IGNORECASE)
+    registros = []
+    for i, trecho in enumerate(partes):
+        registros.append({
+            'concurso': concurso,
+            'arquivo_origem': arquivo_origem,
+            'materia': materia,
+            'tema': base if len(partes) == 1 else f'{base} (parte {i + 1})',
+            'ordem': i,
+            'pagina': None,
+            'trecho': trecho,
+            'hash_conteudo': hashlib.sha256(trecho.encode('utf-8')).hexdigest(),
+        })
+    return registros
+
+
 if __name__ == '__main__':
     src = sys.argv[1]
     concurso = sys.argv[2]

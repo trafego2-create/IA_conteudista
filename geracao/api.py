@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -65,7 +66,14 @@ Regras de negócio importantes, explique ao usuário quando relevante:
   matérias daquele concurso no banco (nomes como "RLM" não são óbvios a partir do pedido do
   usuário, e maiúscula/minúscula ou variações de escrita podem não bater).
 - Questões geradas por IA (Mestre em Questões, Revisão Farol) sempre nascem como pendentes de
-  revisão humana - nenhuma vai ao aluno antes de alguém aprovar.
+  revisão humana - nenhuma vai ao aluno antes de alguém aprovar. Ao resumir uma geração, chame as
+  que passaram de "pendentes de revisão" (NUNCA de "aprovadas" - só quem aprova é o usuário, no
+  botão do card) e as que a ferramenta descartou de "rejeitadas automaticamente", com o motivo.
+- NUNCA escreva questões por conta própria (nem "mais algumas", nem adaptando as anteriores):
+  toda questão nova sai de gerar_questoes, que confere citação e gabarito, grava no banco e cria o
+  botão de revisão. Pedido de "mais questões" = chamar gerar_questoes de novo com os mesmos
+  parâmetros do pedido anterior. Questão que o usuário colar pra conferir você pode analisar à
+  vontade - a proibição é só de inventar questão nova fora da ferramenta.
 - gerar_questoes aceita o parâmetro formato ('certo_errado', padrão, ou 'abcde') pra Mestre em
   Questões. Se o pedido mencionar múltipla escolha ou "alternativas de A a E", SEMPRE passe
   formato='abcde' - sem isso a geração sai em Certo/Errado mesmo o pedido tendo sido outro.
@@ -369,6 +377,8 @@ def chat(req: ChatRequest):
     # montar_simulado ja sao 'aprovada' por definicao, nao precisam de botao
     questoes_geradas = []
     simulados = []
+    gerou_algo = False
+    cobrou_ferramenta = False
 
     for rodada in range(MAX_RODADAS_CHAT):
         # ultima rodada: obriga resposta em texto. Antes, passando de 5 rodadas o endpoint dava
@@ -382,7 +392,20 @@ def chat(req: ChatRequest):
         )
         msg = resposta.choices[0].message
 
+        if (not msg.tool_calls and not gerou_algo and not cobrou_ferramenta and pediu_geracao(req.mensagens)
+                and parece_lista_de_questoes(msg.content)):
+            # achado real 20/11: num "gere mais questões" o modelo do chat escreveu as questões ele
+            # mesmo, imitando as anteriores - sem citação conferida, sem recálculo do gabarito,
+            # sem gravar nem botão de revisão (contas sem resposta entre as alternativas).
+            # Instrução no prompt não basta: obriga a chamar o gerador.
+            cobrou_ferramenta = True
+            mensagens.append({'role': 'system', 'content': AVISO_QUESTAO_SEM_FERRAMENTA})
+            continue
+
         if not msg.tool_calls:
+            if not gerou_algo and pediu_geracao(req.mensagens) and parece_lista_de_questoes(msg.content):
+                msg.content = ('Não consegui gerar essas questões pelo gerador (que confere citação e '
+                               'gabarito). Pode pedir de novo, dizendo concurso, matéria e quantidade?')
             return {
                 'resposta': msg.content,
                 'questoes_geradas': questoes_geradas,
@@ -396,8 +419,19 @@ def chat(req: ChatRequest):
             except json.JSONDecodeError:
                 argumentos = {}
             resultado = executar_ferramenta(chamada.function.name, argumentos)
+            if chamada.function.name in ('gerar_questoes', 'montar_simulado'):
+                gerou_algo = True
             if chamada.function.name == 'gerar_questoes':
                 questoes_geradas.extend(resultado.get('questoes', []))
+                # rejeitada vai so com o motivo: com o texto inteiro o modelo listava a questao
+                # rejeitada na resposta como se fosse boa (so o card avisava)
+                resultado = dict(resultado)
+                resultado['questoes'] = [
+                    q if q.get('status') != 'rejeitada' else
+                    {'id': q.get('id'), 'status': 'rejeitada', 'motivo_rejeicao': q.get('motivo_rejeicao'),
+                     'aviso': 'rejeitada automaticamente - NAO liste esta questao, so diga que foi descartada e o motivo'}
+                    for q in resultado.get('questoes', [])
+                ]
             if chamada.function.name == 'montar_simulado' and resultado.get('questoes'):
                 # o modelo nao redigita o simulado (risco de trocar gabarito/cortar texto em 30+
                 # questoes, e o texto de apoio nem estava no formato): o servidor formata direto
@@ -419,6 +453,39 @@ def chat(req: ChatRequest):
 
 
 MAX_RODADAS_CHAT = 8
+
+AVISO_QUESTAO_SEM_FERRAMENTA = (
+    'ERRO: sua resposta trouxe questões escritas por você mesmo, sem a ferramenta gerar_questoes. '
+    'Isso é proibido: toda questão nova precisa sair de gerar_questoes (é ela que confere a citação, '
+    'recalcula o gabarito, grava no banco e cria o botão de revisão). Chame gerar_questoes agora com '
+    'o concurso, a matéria, o formato e a quantidade do pedido do usuário (se for "mais questões", '
+    'repita os parâmetros do pedido anterior). Não escreva nenhuma questão por conta própria.'
+)
+_QUESTAO_NUMERADA = re.compile(r'(?m)^\s*\d{1,2}\s*[.)-]\s*["“]?\S')
+_GABARITO_LINHA = re.compile(r'(?im)^\s*\**gabarito\**\s*:')
+
+
+def parece_lista_de_questoes(texto: str) -> bool:
+    """Resposta com questão numerada + linha 'Gabarito:' = listagem de questões."""
+    texto = texto or ''
+    return bool(_QUESTAO_NUMERADA.search(texto) and _GABARITO_LINHA.search(texto))
+
+
+_PEDE_GERACAO = re.compile(
+    r'(?i)\b(?:ger[ae]|gerar|gere|cri[ae]|criar|fa[cç]a|fazer|elabor\w*|monte|produz\w*)\b'
+    r'|\b(?:mais|outras?|novas?)\b[^.?!]{0,25}\bquest'
+)
+_PEDE_CONFERENCIA = re.compile(
+    r'(?i)\b(?:confer\w*|confira|corrij\w*|corrig\w*|revis\w*|avali\w*|analis\w*|expliq\w*|explica\w*|'
+    r'est[aá] (?:cert|corret|errad)\w*|por que|porque)\b'
+)
+
+
+def pediu_geracao(mensagens: list) -> bool:
+    """A trava de 'questão escrita pelo próprio chat' só vale quando o usuário pediu questões novas -
+    quem cola uma questão pra conferir recebe resposta com 'Gabarito:' e isso é legítimo."""
+    ultima = next((m.content for m in reversed(mensagens) if m.role == 'user'), '') or ''
+    return bool(_PEDE_GERACAO.search(ultima)) and not _PEDE_CONFERENCIA.search(ultima)
 
 
 def formatar_simulado(simulado: dict) -> str:

@@ -504,14 +504,21 @@ REGRAS:
    conta você mesmo, passo a passo, e só então compare com o GABARITO INFORMADO.
 3. Se, ao resolver, você concluir que o GABARITO INFORMADO está errado (ou que nenhuma das
    alternativas está correta, ou que mais de uma está), marque "bate": false.
-4. Gere só um objeto JSON no formato de saída abaixo, sem texto fora do JSON.
+4. Confira TODOS os dados do enunciado, não só os que levam à resposta: se algum dado contradiz
+   os outros (ex.: sistema com três condições em que a terceira não fecha com as duas primeiras,
+   "progressão de números inteiros" com razão fracionária, valor que não confere com o resto),
+   se falta informação para resolver, ou se o próprio COMENTÁRIO admite que os dados são
+   inconsistentes, marque "bate": false - a questão está mal formulada mesmo que uma alternativa
+   coincida com uma das contas possíveis.
+5. Gere só um objeto JSON no formato de saída abaixo, sem texto fora do JSON.
 
 FORMATO DE SAÍDA (JSON):
 {
-  "resolucao": "raciocínio/conta refeitos do zero, resumido",
+  "resolucao": "raciocínio/conta refeitos do zero, resumido, conferindo cada dado do enunciado",
   "gabarito_calculado": "sua resposta, no mesmo formato do GABARITO INFORMADO",
+  "dados_consistentes": true ou false (false se QUALQUER dado do enunciado contradiz outro, se falta informação, ou se a sua própria resolução encontrou inconsistência),
   "bate": true ou false,
-  "motivo": "curto, preenchido sempre que bate=false"
+  "motivo": "curto, preenchido sempre que bate=false ou dados_consistentes=false"
 }"""
 
 USER_PROMPT_VERIFICAR_GABARITO = """TRECHO (fonte de verdade):
@@ -560,6 +567,11 @@ def verificar_gabarito(openai_client, model: str, trecho: str, questao: dict) ->
         ],
     )
     resultado = json.loads(resposta.choices[0].message.content)
+    # achado 20/11: o verificador escreveu "as tres condicoes sao mutuamente inconsistentes" e mesmo
+    # assim devolveu bate=true porque uma alternativa coincidia com duas das condicoes - a
+    # consistencia dos dados virou pergunta separada e tambem reprova
+    if resultado.get('dados_consistentes') is False:
+        return False, 'dados do enunciado inconsistentes: ' + (resultado.get('motivo') or resultado.get('resolucao') or '')[:300]
     return bool(resultado.get('bate')), resultado.get('motivo') or ''
 
 
@@ -799,9 +811,13 @@ REFERENCIA_ALTERNATIVAS = re.compile(
 # "O texto deixa claro que...", "Conforme a classificação apresentada".
 REFERENCIA_TEXTO_FONTE = re.compile(
     r'\bo texto (?:deixa claro|[ée] expresso|afirma|informa|traz|menciona|apresenta|esclarece|destaca)\b'
-    r'|\bconforme o texto\b|\bclassifica[cç][aã]o apresentada\b'
+    r'|\b(?:conforme|segundo|de acordo com) o (?:texto|trecho)\b|\bclassifica[cç][aã]o apresentada\b'
+    # achado 20/11: "O enunciado descreve exatamente a mesma PA do exercício em que..."
+    r'|\bmesm[ao]\b[^.]{0,60}\bdo exerc[ií]cio\b|\bdo exerc[ií]cio (?:original|anterior|base|de refer[eê]ncia)\b'
     # "crime material" e termo tecnico; so "no material"/"conforme o material" denunciam a fonte
-    r'|\bno material\b|\bconforme o material\b|\bo material (?:traz|afirma|apresenta|informa|destaca|menciona)\b',
+    r'|\bno material\b|\b(?:conforme|segundo|de acordo com) o material\b'
+    r'|\bo material (?:traz|afirma|apresenta|informa|destaca|menciona|descreve|define|explica|chama)\b'
+    r'|\b(?:como|que) o material\b',
     re.IGNORECASE,
 )
 MATERIAS_COM_TEXTO_DE_APOIO = ('portugues', 'ingles', 'redacao', 'lingua')

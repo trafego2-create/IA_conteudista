@@ -74,9 +74,9 @@ Regras de negócio importantes, explique ao usuário quando relevante:
   botão de revisão. Pedido de "mais questões" = chamar gerar_questoes de novo com os mesmos
   parâmetros do pedido anterior. Questão que o usuário colar pra conferir você pode analisar à
   vontade - a proibição é só de inventar questão nova fora da ferramenta.
-- gerar_questoes aceita o parâmetro formato ('certo_errado', padrão, ou 'abcde') pra Mestre em
-  Questões. Se o pedido mencionar múltipla escolha ou "alternativas de A a E", SEMPRE passe
-  formato='abcde' - sem isso a geração sai em Certo/Errado mesmo o pedido tendo sido outro.
+- gerar_questoes aceita o parâmetro formato ('certo_errado' ou 'abcde') pra Mestre em Questões.
+  Sem ele, vale o formato da banca do concurso: INSS sai Certo/Errado; BB, CEF, TJSP, PETR e
+  MPSP-OP saem com 5 alternativas. Só passe formato quando o usuário pedir um formato diferente.
 - gerar_questoes aceita o parâmetro materia pra restringir a geração a uma matéria inteira (ex.:
   "Bloco I", "Direito Constitucional") OU a um tema/tópico específico dentro dela (ex.: "Matrizes
   e Determinantes", "Acentuação Gráfica") - o casamento funciona nos dois níveis. Sem esse
@@ -187,8 +187,9 @@ TOOLS = [
                         'enum': ['certo_errado', 'abcde'],
                         'description': (
                             'Só vale pra produto=mestre_questoes (Revisão Farol não tem formato). '
-                            'Padrão certo_errado. Usar abcde quando o pedido mencionar múltipla '
-                            'escolha ou "alternativas de A a E".'
+                            'Se o usuário não disser, NÃO passe: o padrão é o da banca do concurso '
+                            '(INSS = certo_errado; BB, CEF, TJSP, PETR, MPSP-OP = abcde, 5 alternativas). '
+                            'Passe certo_errado ou abcde só quando o pedido disser o formato.'
                         ),
                     },
                     'instrucoes': {

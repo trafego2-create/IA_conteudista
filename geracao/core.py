@@ -823,6 +823,39 @@ REFERENCIA_TEXTO_FONTE = re.compile(
 MATERIAS_COM_TEXTO_DE_APOIO = ('portugues', 'ingles', 'redacao', 'lingua')
 
 
+FORMATO_PADRAO_CONCURSO = {'INSS': 'certo_errado'}
+
+PROMPT_REESCREVER_SEM_FONTE = """Você revisa a redação de uma questão de concurso que vai direto para o aluno.
+O aluno NÃO vê o material de onde a questão saiu, então o texto não pode se referir a ele
+("o texto destaca", "o material afirma", "segundo o texto", "conforme o trecho", "a mesma ... do
+exercício", "a alternativa" numa questão Certo/Errado etc.). Reescreva SÓ essas passagens, atribuindo
+a informação à lei, à norma, à doutrina ou ao conceito (ex.: "Segundo o art. 5º da CF", "Por
+definição"). NÃO mude gabarito, alternativas, números, nem o conteúdo de nenhum trecho entre aspas.
+Devolva o mesmo objeto JSON, com as mesmas chaves."""
+
+
+def reescrever_sem_fonte(openai_client, model: str, questao: dict) -> dict:
+    """Uma chamada que só corrige a redação; se a resposta mexer em gabarito/alternativas ou vier
+    quebrada, fica a versão original (que então é rejeitada como antes)."""
+    try:
+        resposta = openai_client.chat.completions.create(
+            model=model,
+            response_format={'type': 'json_object'},
+            messages=[
+                {'role': 'system', 'content': PROMPT_REESCREVER_SEM_FONTE},
+                {'role': 'user', 'content': json.dumps(questao, ensure_ascii=False)},
+            ],
+        )
+        nova = json.loads(resposta.choices[0].message.content)
+    except Exception:  # noqa: BLE001
+        return questao
+    if nova.get('gabarito') != questao.get('gabarito') or nova.get('alternativas') != questao.get('alternativas'):
+        return questao
+    if not (nova.get('enunciado') or '').strip():
+        return questao
+    return {**questao, **{k: nova[k] for k in ('enunciado', 'comentario', 'resposta', 'resolucao') if k in nova and nova[k]}}
+
+
 def cita_fonte_interna(questao: dict, formato: str = None, materia: str = None) -> str:
     """Primeira expressao que denuncia a fonte interna (o aluno nao ve o TRECHO), ou ''."""
     partes = [questao.get('enunciado'), questao.get('comentario'), questao.get('resposta')]
@@ -843,6 +876,10 @@ def gerar_questao(
     if produto not in PRODUTOS:
         raise ProdutoInvalido(f'produto deve ser um de {list(PRODUTOS)}, recebido {produto!r}')
     produto_config = PRODUTOS[produto]
+    if not formato and produto == 'mestre_questoes':
+        # achado 18/12 (Milene): "15 questões para o Banco do Brasil" saiu Certo/Errado - o padrão
+        # era fixo. O formato padrão é o da banca do concurso (só o INSS/CESPE é Certo/Errado)
+        formato = FORMATO_PADRAO_CONCURSO.get(resolver_concurso(concurso or ''), 'abcde')
     formato_resolvido = formato or produto_config['formato_padrao']
     if formato_resolvido not in produto_config['formatos']:
         raise ProdutoInvalido(
@@ -921,6 +958,11 @@ def gerar_questao(
         cita_fonte = cita_fonte_interna(questao, formato_resolvido, registro['materia'])
         if not cita_fonte:
             break
+    if cita_fonte:
+        # achado 18/12: 2 de 15 questões boas descartadas só por "o texto destaca" no comentário.
+        # Em vez de jogar fora, reescreve a redação sem mexer em gabarito/alternativas/citações
+        questao = reescrever_sem_fonte(openai_client, model, questao)
+        cita_fonte = cita_fonte_interna(questao, formato_resolvido, registro['materia'])
     if formato_resolvido == 'abcde':
         embaralhar_alternativas(questao)
 
